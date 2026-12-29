@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -780,5 +780,135 @@ def test_login_by_pwd_via_mock(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         assert c.fitness_token == F_TOKEN
         await c.aclose()
+
+    _run(scenario())
+
+
+# ---------------- RunningRealtime offline tests ----------------
+
+
+class _FakeStream:
+    """Mock _WebSocketStream replacement for offline tests."""
+
+    def __init__(self, incoming: list[str]) -> None:
+        self.incoming = list(incoming)
+        self.sent: list[str] = []
+        self.closed = False
+
+    async def send_text(self, text: str) -> None:
+        self.sent.append(text)
+
+    async def recv_text(self, deadline: float | None = None) -> str:
+        _ = deadline
+        if not self.incoming:
+            raise TimeoutError
+        item = self.incoming.pop(0)
+        if item == "__HANG__":
+            await asyncio.sleep(60)
+        return item
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def test_running_realtime_listen(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyustc.tc.sunshine import realtime as rt_mod
+
+    fake = _FakeStream(
+        [
+            '0{"sid":"abc","pingInterval":25000,"pingTimeout":60000}',
+            "40",
+            "2",  # engine.io ping -> should reply 3
+            "3",
+            '42["push_screen_message",{"hello":1}]',  # unrelated event -> skip
+            '42["student_running_data",{"lastLocationId":"3","totalDistance":"1200","validDistance":"1050","totalTime":310,"startTime":"12:00:01"}]',
+            '42["student_running_violation",{"violationName":"speed","message":"速度异常"}]',
+            '42["student_running_end",{"runningTaskId":123}]',
+            "__HANG__",
+        ]
+    )
+
+    async def fake_ws_connect(
+        host: str, port: int, path_qs: str, deadline: float | None = 15.0
+    ) -> _FakeStream:
+        _ = (deadline, port)
+        assert host == "tc.ustc.edu.cn"
+        assert "clientType=student_h5" in path_qs
+        assert "token=" + S_TOKEN in path_qs
+        assert "userId=4515" in path_qs
+        return fake
+
+    monkeypatch.setattr(rt_mod._WebSocketStream, "connect", fake_ws_connect)  # pyright: ignore[reportPrivateUsage]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/sunshine/user/getLoginUserInfo"
+        assert request.headers.get("SPE-TOKEN") == S_TOKEN
+        return _ok({"userId": "4515"})
+
+    async def scenario() -> None:
+        async with TCClient(
+            sunshine_token=S_TOKEN, transport=httpx.MockTransport(handler)
+        ) as client:
+            async with rt_mod.RunningRealtime(client) as rt:
+                assert "40" in fake.sent
+                out: list[rt_mod.RunningRealtimeEvent] = []
+                async for ev in rt.listen():
+                    out.append(ev)
+                    if ev.kind == "end":
+                        break
+            assert fake.closed is True
+            assert out[0].kind == "running_data"
+            assert out[0].data["lastLocationId"] == "3"
+            assert out[0].data["validDistance"] == "1050"
+            assert out[1].kind == "violation"
+            assert out[1].data["message"] == "速度异常"
+            assert out[2].kind == "end"
+            # Engine.IO ping "2" received -> client must have replied "3"
+            assert "3" in fake.sent
+
+    _run(scenario())
+
+
+def test_websocket_stream_frame_codec() -> None:
+
+    class _MemWriter:
+        def __init__(self) -> None:
+            self.buf = bytearray()
+
+        def write(self, data: bytes) -> None:
+            self.buf.extend(data)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        r = asyncio.StreamReader()
+        w = _MemWriter()
+        # Feed a masked text frame containing '42["student_running_data",{}]'
+        payload = b'42["student_running_data",{"totalTime":1}]'
+        mask = b"\x01\x02\x03\x04"
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        r.feed_data(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
+        from pyustc.tc.sunshine import realtime as rt_mod
+
+        ws_cls = rt_mod._WebSocketStream  # pyright: ignore[reportPrivateUsage]
+        ws = ws_cls(r, cast(asyncio.StreamWriter, cast(Any, w)))
+        text = await ws.recv_text(deadline=1.0)
+        assert text == '42["student_running_data",{"totalTime":1}]'
+
+        # Test send_text produces masked client frame
+        await ws.send_text("40")
+        raw = bytes(w.buf)
+        assert raw[0] == 0x81 and (raw[1] & 0x80)
+        n = raw[1] & 0x7F
+        m = raw[2:6]
+        body = bytes(b ^ m[i % 4] for i, b in enumerate(raw[6 : 6 + n]))
+        assert body == b"40"
 
     _run(scenario())
