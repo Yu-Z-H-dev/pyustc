@@ -5,6 +5,20 @@ from typing import Any
 from pyustc.tc.core.client import TCClient
 
 
+async def get_venue_status(client: TCClient) -> dict[str, Any]:
+    """查询阳光跑各场地的运行状态与点位概况.
+
+    Returns:
+        响应信封, ``data`` 为场地列表. 每项包含 ``venueId``、``venueName``、
+        ``inRunningPeriod`` (当前是否在可跑步时段内)、``configCompleteFlag``、
+        ``startTime`` / ``endTime`` (每日可跑时段)、``locationList`` (点位编号列表等).
+        前端跑步页会选取第一个 ``inRunningPeriod`` 且 ``configCompleteFlag`` 为真的场地作为默认跑步场地.
+    """
+    return await client.post(
+        "/sunshine/h5/studentTask/studentRunning/getVenueStatus", {}
+    )
+
+
 async def current_running_task(client: TCClient) -> dict[str, Any]:
     """查询当前正在进行中的跑步实例(无进行中的跑步时 data 为空)."""
     return await client.post(

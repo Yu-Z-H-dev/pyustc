@@ -912,3 +912,33 @@ def test_websocket_stream_frame_codec() -> None:
         assert body == b"40"
 
     _run(scenario())
+
+
+def test_sunshine_get_venue_status() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert (
+            request.url.path == "/sunshine/h5/studentTask/studentRunning/getVenueStatus"
+        )
+        assert request.method == "POST"
+        assert json.loads(request.content.decode()) == {}
+        assert request.headers.get("SPE-TOKEN") == S_TOKEN
+        return _ok(
+            [
+                {
+                    "venueId": "1000000000000784677",
+                    "venueName": "东区",
+                    "inRunningPeriod": True,
+                    "configCompleteFlag": True,
+                    "startTime": "06:00",
+                    "endTime": "22:30",
+                }
+            ]
+        )
+
+    async def scenario() -> None:
+        async with _make_client(handler) as c:
+            r = await s_running.get_venue_status(c)
+            assert r["code"] == 200
+            assert r["data"][0]["venueName"] == "东区"
+
+    _run(scenario())
